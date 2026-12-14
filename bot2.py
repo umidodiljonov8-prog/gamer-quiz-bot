@@ -17,6 +17,7 @@ KUNLIK_SEKUND = 24 * 60 * 60
 LEVEL_XP = 500  # Har 500 XP da +1 Level (cheksiz)
 
 bot = telebot.TeleBot(BOT_TOKEN)
+app = Flask(__name__)
 
 berilgan_savollar = {}
 faol_testlar = {}
@@ -38,13 +39,16 @@ DARAJALAR = {
     "🔴 Qiyin (Legend)": "faqat haqiqiy ekspert geymerlar biladigan chuqur va qiyin savollar"
 }
 
-MENYU_TUGMALARI = set(OYINLAR.keys()) | set(DARAJALAR.keys()) | {
-    "🏆 Reyting",
-    "🎁 Kunlik +300 XP",
-    "📊 Mening XP va o'rnim",
-    "⬅️ Orqaga",
-    "🆔 FF UID tekshirish",
-}
+TAVSIYA_MODELLAR = [
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "gemma2-9b-it",
+]
+
+
+@app.route("/")
+def index():
+    return "Bot ishlayapti!"
 
 
 def bazani_yuklash() -> dict:
@@ -85,7 +89,7 @@ def geymerni_royxatga_ol(user) -> dict:
             if ism and reyting[uid].get("ism") != ism:
                 reyting[uid]["ism"] = ism
                 bazani_saqlash(reyting)
-        return reyting[uid]
+        return dict(reyting[uid])
 
 
 def xp_qoshish(uid: int, miqdor: int, oyin_qosh: bool = False):
@@ -166,20 +170,6 @@ def daraja_klaviaturasi():
     return markup
 
 
-def mavjud_model_top(headers: dict) -> str:
-    try:
-        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=15)
-        if r.status_code == 200:
-            models = r.json().get("data", [])
-            for m in models:
-                mid = m.get("id", "")
-                if mid and "whisper" not in mid.lower() and "guard" not in mid.lower():
-                    return mid
-    except Exception:
-        pass
-    return "openai/gpt-oss-20b"
-
-
 def vaqt_formatla(sekund: int) -> str:
     sekund = max(0, int(sekund))
     soat = sekund // 3600
@@ -229,6 +219,82 @@ def ff_uid_aniqla(uid_raqam: str):
         except Exception:
             continue
 
+    return None
+
+
+def groq_model_aniqla(headers: dict) -> str:
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    for model_id in TAVSIYA_MODELLAR:
+        try:
+            r = requests.post(
+                url,
+                headers=headers,
+                json={
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "ok"}],
+                    "max_tokens": 5,
+                    "temperature": 0.1
+                },
+                timeout=12
+            )
+            if r.status_code == 200:
+                return model_id
+        except Exception:
+            continue
+
+    try:
+        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=12)
+        if r.status_code == 200:
+            for m in r.json().get("data", []):
+                mid = m.get("id", "")
+                if mid and not any(x in mid.lower() for x in ("whisper", "guard", "tts", "audio", "vision")):
+                    return mid
+    except Exception:
+        pass
+
+    return "llama-3.3-70b-versatile"
+
+
+def json_savolni_ajrat(matn: str, oldingi: set):
+    if not matn:
+        return None
+    boshi = matn.find("{")
+    oxiri = matn.rfind("}")
+    if boshi == -1 or oxiri == -1 or oxiri <= boshi:
+        return None
+
+    raw = matn[boshi:oxiri + 1]
+    toza = re.sub(r",\s*([\]}])", r"\1", raw)
+
+    for nomzod in (raw, toza):
+        try:
+            item = json.loads(nomzod)
+            if not isinstance(item, dict):
+                continue
+            savol_raw = str(item.get("savol", "")).strip()
+            var_raw = item.get("variantlar", [])
+            if not savol_raw or not isinstance(var_raw, list) or savol_raw in oldingi:
+                continue
+
+            variantlar = [str(v).strip()[:80] for v in var_raw if str(v).strip()][:4]
+            if len(variantlar) != 4:
+                continue
+
+            try:
+                togri_id = int(item.get("togri_index", 0))
+            except (ValueError, TypeError):
+                togri_id = 0
+
+            if not (0 <= togri_id < 4):
+                togri_id = 0
+
+            return {
+                "savol": savol_raw[:250],
+                "variantlar": variantlar,
+                "togri_index": togri_id
+            }
+        except json.JSONDecodeError:
+            continue
     return None
 
 
@@ -413,135 +479,134 @@ def test_boshlash(message):
         reply_markup=asosiy_klaviatura()
     )
 
-    kalit = f"{oyin}_{daraja}"
-    berilgan_savollar.setdefault(uid, {}).setdefault(kalit, [])
-    oldingi = set(berilgan_savollar[uid][kalit][-30:])
+    def jarayon():
+        kalit = f"{oyin}_{daraja}"
+        berilgan_savollar.setdefault(uid, {}).setdefault(kalit, [])
+        oldingi = set(berilgan_savollar[uid][kalit][-40:])
 
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    model_nomi = "openai/gpt-oss-20b"
-
-    try:
-        test_r = requests.post(
-            url,
-            headers=headers,
-            json={"model": model_nomi, "messages": [{"role": "user", "content": "ok"}], "temperature": 0.2},
-            timeout=15
-        )
-        if test_r.status_code == 404:
-            model_nomi = mavjud_model_top(headers)
-    except Exception:
-        pass
-
-    def bitta_savol_ol(tartib_raqami: int):
-        taqiq_roxyat = list(oldingi)[-15:]
-        taqiq = ("Oldingi savollar: " + " | ".join(taqiq_roxyat)) if taqiq_roxyat else ""
-
-        prompt = (
-            f"Mavzu: {OYINLAR[oyin]}. Qiyinlik: {DARAJALAR[daraja]}.\n"
-            f"O'zbek tilida {tartib_raqami}-savol uchun FAQAT 1 ta test savoli tuz.\n"
-            "Javobni FAQAT quyidagi ko'rinishda qaytar (boshqa matn yozma):\n"
-            '{"savol": "Savol matni?", "variantlar": ["A", "B", "C", "D"], "togri_index": 0}\n'
-            "Qoidalar: savol <= 180 belgi, har bir variant <= 70 belgi, 4 ta variant, togri_index 0..3.\n"
-            f"{taqiq}"
-        )
-
-        for _ in range(2):
-            data = {
-                "model": model_nomi,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.7
-            }
-            resp = requests.post(url, headers=headers, json=data, timeout=30)
-            res = resp.json()
-
-            if resp.status_code != 200 or "choices" not in res:
-                continue
-
-            matn = res["choices"][0]["message"].get("content", "")
-            boshi = matn.find("{")
-            oxiri = matn.rfind("}")
-            if boshi == -1 or oxiri == -1 or oxiri <= boshi:
-                continue
-
-            raw = matn[boshi:oxiri + 1]
-            toza = re.sub(r",\s*([\]}])", r"\1", raw)
-
-            for nomzod in (raw, toza):
-                try:
-                    item = json.loads(nomzod)
-                    if not isinstance(item, dict):
-                        continue
-                    savol_raw = str(item.get("savol", "")).strip()
-                    var_raw = item.get("variantlar", [])
-                    if not savol_raw or not isinstance(var_raw, list) or savol_raw in oldingi:
-                        continue
-                    variantlar = [str(v).strip()[:90] for v in var_raw if str(v).strip()][:4]
-                    if len(variantlar) < 2:
-                        continue
-                    try:
-                        togri_id = int(item.get("togri_index", 0))
-                    except (ValueError, TypeError):
-                        togri_id = 0
-                    if not (0 <= togri_id < len(variantlar)):
-                        togri_id = 0
-
-                    return {
-                        "savol": savol_raw,
-                        "variantlar": variantlar,
-                        "togri_index": togri_id
-                    }
-                except json.JSONDecodeError:
-                    continue
-        return None
-
-    try:
-        savollar = []
-        for i in range(1, 11):
-            s = bitta_savol_ol(i)
-            if s:
-                savollar.append(s)
-                oldingi.add(s["savol"])
-
-        if not savollar:
-            bot.send_message(
-                uid,
-                "Voy, hozir savollar biroz uyatchanlik qilib qoldi 😅 Yana bir marta bosib yubor!"
-            )
-            return
-
-        faol_testlar[uid] = {
-            "oyin": oyin,
-            "daraja": daraja,
-            "jami": len(savollar),
-            "yechilgan": 0,
-            "togri": 0,
-            "poll_javoblar": {}
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json",
         }
 
-        for idx, item in enumerate(savollar, start=1):
-            savol_matni = f"{idx}/{len(savollar)}. {item['savol']}"[:295]
-            togri_id = item["togri_index"]
-            berilgan_savollar[uid][kalit].append(item["savol"])
+        try:
+            model_nomi = groq_model_aniqla(headers)
+            savollar = []
 
-            msg = bot.send_poll(
-                chat_id=uid,
-                question=savol_matni,
-                options=item["variantlar"],
-                type="quiz",
-                correct_option_id=togri_id,
-                is_anonymous=False
+            for i in range(1, 11):
+                taqiq_royxat = list(oldingi)[-15:]
+                taqiq = ("Oldingi savollar: " + " | ".join(taqiq_royxat)) if taqiq_royxat else ""
+
+                prompt = (
+                    f"Mavzu: {OYINLAR[oyin]}.\n"
+                    f"Qiyinlik darajasi: {DARAJALAR[daraja]}.\n"
+                    f"O'zbek tilida {i}-savol uchun FAQAT 1 ta test savoli tuz.\n"
+                    "Javobni FAQAT quyidagi JSON ko'rinishda qaytar (boshqa matn yozma):\n"
+                    '{"savol": "Savol matni?", "variantlar": ["A", "B", "C", "D"], "togri_index": 0}\n'
+                    "Qoidalar: savol <= 180 belgi, har bir variant <= 65 belgi, 4 ta variant, togri_index 0..3.\n"
+                    f"{taqiq}"
+                )
+
+                topildi = None
+                for _ in range(2):
+                    resp = requests.post(
+                        url,
+                        headers=headers,
+                        json={
+                            "model": model_nomi,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.75,
+                            "max_tokens": 350
+                        },
+                        timeout=25
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    res = resp.json()
+                    if "choices" not in res or not res["choices"]:
+                        continue
+                    matn = res["choices"][0]["message"].get("content", "")
+                    nomzod = json_savolni_ajrat(matn, oldingi)
+                    if nomzod:
+                        topildi = nomzod
+                        break
+
+                if topildi:
+                    savollar.append(topildi)
+                    oldingi.add(topildi["savol"])
+
+            if not savollar:
+                bot.send_message(
+                    uid,
+                    "Voy, hozir savollar biroz uyatchanlik qilib qoldi 😅 Yana bir marta bosib yubor!"
+                )
+                return
+
+            faol_testlar[uid] = {
+                "oyin": oyin,
+                "daraja": daraja,
+                "jami": len(savollar),
+                "yechilgan": 0,
+                "togri": 0,
+                "poll_javoblar": {}
+            }
+
+            for idx, item in enumerate(savollar, start=1):
+                savol_matni = f"{idx}/{len(savollar)}. {item['savol']}"[:295]
+                togri_id = item["togri_index"]
+                berilgan_savollar[uid][kalit].append(item["savol"])
+
+                msg = bot.send_poll(
+                    chat_id=uid,
+                    question=savol_matni,
+                    options=item["variantlar"],
+                    type="quiz",
+                    correct_option_id=togri_id,
+                    is_anonymous=False
+                )
+                faol_testlar[uid]["poll_javoblar"][msg.poll.id] = togri_id
+
+        except Exception as e:
+            bot.send_message(
+                uid,
+                f"Kichik texnik sho'xlik bo'ldi: {e}\nXafa bo'lmay, yana bir urinib ko'ramiz! 😊"
             )
-            faol_testlar[uid]["poll_javoblar"][msg.poll.id] = togri_id
 
-    except Exception as e:
-        bot.send_message(
+    threading.Thread(target=jarayon, daemon=True).start()
+
+
+@bot.message_handler(func=lambda m: True, content_types=["text"])
+def matn_qabul_qiluvchi(message):
+    uid = message.chat.id
+    matn = (message.text or "").strip()
+
+    if uid in FF_UID_KUTAYOTGANLAR:
+        FF_UID_KUTAYOTGANLAR.discard(uid)
+        malumot = ff_uid_aniqla(matn)
+        if not malumot:
+            bot.send_message(
+                uid,
+                "Hmm, bu UID bo'yicha ma'lumot topilmadi yoki raqam xato kiritildi 😅\n"
+                "Qaytadan tekshirish uchun **🆔 FF UID tekshirish** tugmasini bos.",
+                parse_mode="Markdown",
+                        bot.send_message(
             uid,
-            f"Kichik texnik sho'xlik bo'ldi: {e}\nXafa bo'lmay, yana bir urinib ko'ramiz! 😊"
+            f"🆔 **Free Fire Akkaunt Topildi!**\n\n"
+            f"👤 **Nik:** {malumot['ism']}\n"
+            f"🔢 **UID:** `{malumot['uid']}`\n"
+            f"📈 **Level:** {malumot['level'] or 'Noma’lum'}\n"
+            f"🌍 **Region:** {malumot['region'] or 'Noma’lum'}",
+            parse_mode="Markdown",
+            reply_markup=asosiy_klaviatura()
         )
+        return
+
+    bot.send_message(
+        uid,
+        "Menyudan o'yin yoki bo'lim tanla, shunda birga o'ynaymiz! 👇",
+        reply_markup=asosiy_klaviatura()
+    )
 
 
 @bot.poll_answer_handler()
@@ -574,9 +639,39 @@ def handle_poll_answer(poll_answer):
             bir_togri_xp = 60 if "Qiyin" in daraja else (40 if "O'rtacha" in daraja else 20)
             qoshilgan_xp = togri * bir_togri_xp
 
-            eski_xp = int(reyting.get(str(uid), {}).get("xp", 0))
+            with baza_lock:
+                eski_xp = int(reyting.get(str(uid), {}).get("xp", 0))
             eski_lvl, _ = level_hisobla(eski_xp)
 
             xp_qoshish(uid, qoshilgan_xp, oyin_qosh=True)
             orn, jami_reyting = reyting_orni_ol(uid)
-            jami_xp = int(reyting.get(str(uid)
+
+            with baza_lock:
+                jami_xp = int(reyting.get(str(uid), {}).get("xp", 0))
+
+            yangi_lvl, qolgan_xp = level_hisobla(jami_xp)
+            lvl_xabar = f"\n🥳 **Tabriklayman! Leveling {yangi_lvl} ga ko'tarildi!**" if yangi_lvl > eski_lvl else ""
+
+            faol_testlar.pop(uid, None)
+
+            bot.send_message(
+                uid,
+                f"🏁 **Test yakunlandi!** ({oyin} — {daraja})\n\n"
+                f"✅ To'g'ri javoblar: **{togri} / {jami}** ({foiz}%)\n"
+                f"⚡ Qo'shilgan XP: **+{qoshilgan_xp} XP**\n"
+                f"💎 Jami XP: **{jami_xp} XP**\n"
+                f"📈 Level: **{yangi_lvl}** (keyingi levelgacha +{qolgan_xp} XP)\n"
+                f"🏅 Reyting: **#{orn}** / {jami_reyting}\n"
+                f"🎖 Unvon: **{unvon_aniqla(jami_xp)}**{lvl_xabar}",
+                parse_mode="Markdown",
+                reply_markup=asosiy_klaviatura()
+            )
+
+
+if __name__ == "__main__":
+    threading.Thread(
+        target=lambda: app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False, use_reloader=False),
+        daemon=True
+    ).start()
+    bot.infinity_polling(skip_pending=True)
+        
